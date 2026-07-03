@@ -1,0 +1,202 @@
+# CD — runs on every merge to main.
+#
+# Authentication uses GitHub OIDC federation: each job assumes a short-lived
+# IAM role through configure-aws-credentials. No long-lived AWS keys are
+# stored in the repository.
+#
+# Promotion model: the image is built and scanned once, then the same
+# immutable tag (short git SHA) moves dev -> staging -> production. The
+# staging and production jobs bind to protected GitHub environments, so
+# required reviewers approve each promotion.
+#
+# Repository configuration expected:
+#   vars.AWS_ACCOUNT_ID          e.g. 123456789012
+#   vars.AWS_REGION              e.g. us-east-1
+#   secrets.AWS_CI_ROLE_ARN      role for ECR push (trusts this repo via OIDC)
+#   secrets.AWS_DEPLOY_ROLE_ARN  role for EKS deploys (trusts this repo via OIDC)
+
+name: CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: cd-main
+  cancel-in-progress: false
+
+env:
+  ECR_REPOSITORY: orders-api
+  CHART_PATH: charts/microservice
+  HELM_RELEASE: orders-api
+
+jobs:
+  build-and-push:
+    name: Build, scan, and push to ECR
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute image tag
+        id: meta
+        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build image
+        run: |
+          docker build \
+            --file app/Dockerfile \
+            --build-arg GIT_SHA=${{ github.sha }} \
+            --tag ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.meta.outputs.tag }} \
+            .
+
+      - name: Trivy image scan (fail on HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@0.29.0
+        with:
+          image-ref: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.meta.outputs.tag }}
+          format: table
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+
+      - name: Push image
+        run: docker push ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.meta.outputs.tag }}
+
+  deploy-dev:
+    name: Deploy to dev
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment:
+      name: dev
+      url: https://orders.dev.example.com
+    env:
+      EKS_CLUSTER: platform-nonprod
+      NAMESPACE: orders-dev
+      VALUES_FILE: charts/microservice/values-dev.yaml
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      - name: Deploy with Helm
+        run: |
+          aws eks update-kubeconfig --name "$EKS_CLUSTER" --region ${{ vars.AWS_REGION }}
+          helm upgrade --install "$HELM_RELEASE" "$CHART_PATH" \
+            --namespace "$NAMESPACE" \
+            --create-namespace \
+            --values "$VALUES_FILE" \
+            --set image.repository=${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }} \
+            --set image.tag=${{ needs.build-and-push.outputs.image-tag }} \
+            --set env.GIT_SHA=${{ github.sha }} \
+            --atomic --wait --timeout 5m --history-max 10
+
+      - name: Smoke test
+        run: |
+          kubectl --namespace "$NAMESPACE" run "smoke-${{ github.run_id }}" \
+            --rm --attach --restart=Never \
+            --image=curlimages/curl:8.11.1 -- \
+            curl --fail --silent --show-error --max-time 10 \
+            http://orders-api-microservice/healthz
+
+  deploy-staging:
+    name: Deploy to staging
+    runs-on: ubuntu-latest
+    needs: [build-and-push, deploy-dev]
+    environment:
+      name: staging
+      url: https://orders.staging.example.com
+    env:
+      EKS_CLUSTER: platform-nonprod
+      NAMESPACE: orders-staging
+      VALUES_FILE: charts/microservice/values-staging.yaml
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      - name: Deploy with Helm
+        run: |
+          aws eks update-kubeconfig --name "$EKS_CLUSTER" --region ${{ vars.AWS_REGION }}
+          helm upgrade --install "$HELM_RELEASE" "$CHART_PATH" \
+            --namespace "$NAMESPACE" \
+            --create-namespace \
+            --values "$VALUES_FILE" \
+            --set image.repository=${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }} \
+            --set image.tag=${{ needs.build-and-push.outputs.image-tag }} \
+            --set env.GIT_SHA=${{ github.sha }} \
+            --atomic --wait --timeout 5m --history-max 10
+
+  deploy-prod:
+    name: Deploy to production
+    runs-on: ubuntu-latest
+    needs: [build-and-push, deploy-staging]
+    # The production environment requires manual reviewer approval in
+    # repository settings before this job starts.
+    environment:
+      name: production
+      url: https://orders.example.com
+    env:
+      EKS_CLUSTER: platform-prod
+      NAMESPACE: orders-prod
+      VALUES_FILE: charts/microservice/values-prod.yaml
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      - name: Deploy with Helm
+        run: |
+          aws eks update-kubeconfig --name "$EKS_CLUSTER" --region ${{ vars.AWS_REGION }}
+          helm upgrade --install "$HELM_RELEASE" "$CHART_PATH" \
+            --namespace "$NAMESPACE" \
+            --create-namespace \
+            --values "$VALUES_FILE" \
+            --set image.repository=${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }} \
+            --set image.tag=${{ needs.build-and-push.outputs.image-tag }} \
+            --set env.GIT_SHA=${{ github.sha }} \
+            --atomic --wait --timeout 10m --history-max 10
+
+      - name: Verify rollout
+        run: |
+          aws eks update-kubeconfig --name "$EKS_CLUSTER" --region ${{ vars.AWS_REGION }}
+          kubectl --namespace "$NAMESPACE" rollout status deployment/orders-api-microservice --timeout=120s

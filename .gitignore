@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.coverage
+.coverage.*
+.pytest_cache/
+.ruff_cache/
+app/reports/
+
+# Helm
+charts/**/*.tgz
+charts/**/charts/
+
+# IDE and editors
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+
+# Local environment files
+.env
+.env.*
+*.local

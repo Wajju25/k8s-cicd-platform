@@ -1,0 +1,6 @@
+# The build context is the repository root (docker build -f app/Dockerfile .).
+# Exclude everything, then allow only what the image needs.
+*
+!app/requirements.txt
+!app/orders_api/
+app/orders_api/**/__pycache__/
