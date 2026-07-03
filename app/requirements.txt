@@ -1,0 +1,3 @@
+# Runtime dependencies — keep pinned; Renovate/Dependabot bumps these via PR.
+fastapi==0.115.12
+uvicorn[standard]==0.34.0

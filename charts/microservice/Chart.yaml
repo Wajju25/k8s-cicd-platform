@@ -1,0 +1,15 @@
+apiVersion: v2
+name: microservice
+description: >-
+  Generic Helm chart for deploying containerized microservices to Amazon EKS
+  with ALB ingress, IRSA, HPA, and hardened pod security defaults. Used by the
+  k8s-cicd-platform pipelines to deploy the orders-api sample service.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - microservice
+  - eks
+  - cicd
+maintainers:
+  - name: Wajahat Uddin Syed

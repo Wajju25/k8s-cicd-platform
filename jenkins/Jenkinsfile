@@ -1,0 +1,245 @@
+#!/usr/bin/env groovy
+/*
+ * Declarative pipeline for the orders-api service.
+ *
+ * Flow: checkout -> static checks -> unit tests -> docker build -> Trivy scan
+ *       -> push to ECR -> deploy dev -> smoke test -> deploy staging
+ *       -> manual approval -> deploy prod.
+ *
+ * The shared library lives in this repository under jenkins/ and is
+ * registered in Jenkins as a Global Trusted Pipeline Library named
+ * "cicd-shared-lib" (Library Path: jenkins/).
+ *
+ * Agent requirements: docker, aws CLI v2, helm 3, kubectl, trivy, python3.12.
+ * AWS access comes from the agent's instance profile — no static keys.
+ */
+
+@Library('cicd-shared-lib') _
+
+import org.cicd.PipelineUtils
+
+pipeline {
+    agent { label 'linux && docker' }
+
+    options {
+        timestamps()
+        ansiColor('xterm')
+        disableConcurrentBuilds()
+        timeout(time: 60, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '10'))
+    }
+
+    environment {
+        AWS_REGION      = 'us-east-1'
+        AWS_ACCOUNT_ID  = '123456789012'
+        ECR_REGISTRY    = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        IMAGE_REPO      = 'orders-api'
+        CHART_PATH      = 'charts/microservice'
+        HELM_RELEASE    = 'orders-api'
+        NONPROD_CLUSTER = 'platform-nonprod'
+        PROD_CLUSTER    = 'platform-prod'
+        TRIVY_SEVERITY  = 'HIGH,CRITICAL'
+        SLACK_CHANNEL   = '#platform-deploys'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.IMAGE_TAG = PipelineUtils.shortSha(env.GIT_COMMIT)
+                    env.IMAGE_URI = PipelineUtils.imageUri(env.ECR_REGISTRY, env.IMAGE_REPO, env.IMAGE_TAG)
+                    currentBuild.description = "image ${env.IMAGE_TAG}"
+                }
+            }
+        }
+
+        stage('Static Checks') {
+            parallel {
+                stage('Lint (ruff)') {
+                    steps {
+                        dir('app') {
+                            sh '''
+                                python3 -m venv .venv
+                                . .venv/bin/activate
+                                pip install --quiet -r requirements-dev.txt
+                                ruff check .
+                                ruff format --check .
+                            '''
+                        }
+                    }
+                }
+                stage('Helm Lint') {
+                    steps {
+                        sh '''
+                            helm lint ${CHART_PATH} --values ${CHART_PATH}/values-dev.yaml
+                            helm lint ${CHART_PATH} --values ${CHART_PATH}/values-staging.yaml
+                            helm lint ${CHART_PATH} --values ${CHART_PATH}/values-prod.yaml
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Unit Tests') {
+            steps {
+                dir('app') {
+                    sh '''
+                        . .venv/bin/activate
+                        pytest --junitxml=reports/pytest.xml \
+                               --cov --cov-report=xml:reports/coverage.xml
+                    '''
+                }
+            }
+            post {
+                always {
+                    junit 'app/reports/pytest.xml'
+                    archiveArtifacts artifacts: 'app/reports/coverage.xml', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                script {
+                    buildAndPush(
+                        registry:   env.ECR_REGISTRY,
+                        repository: env.IMAGE_REPO,
+                        tag:        env.IMAGE_TAG,
+                        region:     env.AWS_REGION,
+                        dockerfile: 'app/Dockerfile',
+                        context:    '.',
+                        buildArgs:  [GIT_SHA: env.GIT_COMMIT],
+                        push:       false,   // scan before anything leaves the agent
+                    )
+                }
+            }
+        }
+
+        stage('Trivy Image Scan') {
+            steps {
+                sh '''
+                    trivy image \
+                        --severity ${TRIVY_SEVERITY} \
+                        --ignore-unfixed \
+                        --exit-code 1 \
+                        --format table \
+                        ${IMAGE_URI}
+                '''
+            }
+        }
+
+        stage('Push to ECR') {
+            when { branch 'main' }
+            steps {
+                script {
+                    buildAndPush(
+                        registry:   env.ECR_REGISTRY,
+                        repository: env.IMAGE_REPO,
+                        tag:        env.IMAGE_TAG,
+                        region:     env.AWS_REGION,
+                        build:      false,   // image already built and scanned
+                    )
+                }
+            }
+        }
+
+        stage('Deploy: Dev') {
+            when { branch 'main' }
+            steps {
+                script {
+                    deployHelm(
+                        release:    env.HELM_RELEASE,
+                        chart:      env.CHART_PATH,
+                        namespace:  'orders-dev',
+                        cluster:    env.NONPROD_CLUSTER,
+                        region:     env.AWS_REGION,
+                        valuesFile: "${env.CHART_PATH}/values-dev.yaml",
+                        set:        ['image.tag': env.IMAGE_TAG, 'env.GIT_SHA': env.GIT_COMMIT],
+                    )
+                }
+            }
+        }
+
+        stage('Smoke Test: Dev') {
+            when { branch 'main' }
+            steps {
+                sh '''
+                    kubectl --namespace orders-dev run smoke-${BUILD_NUMBER} \
+                        --rm --attach --restart=Never \
+                        --image=curlimages/curl:8.11.1 -- \
+                        curl --fail --silent --show-error --max-time 10 \
+                        http://orders-api-microservice/healthz
+                '''
+            }
+        }
+
+        stage('Deploy: Staging') {
+            when { branch 'main' }
+            steps {
+                script {
+                    deployHelm(
+                        release:    env.HELM_RELEASE,
+                        chart:      env.CHART_PATH,
+                        namespace:  'orders-staging',
+                        cluster:    env.NONPROD_CLUSTER,
+                        region:     env.AWS_REGION,
+                        valuesFile: "${env.CHART_PATH}/values-staging.yaml",
+                        set:        ['image.tag': env.IMAGE_TAG, 'env.GIT_SHA': env.GIT_COMMIT],
+                    )
+                }
+            }
+        }
+
+        stage('Approve Production Release') {
+            when { branch 'main' }
+            options { timeout(time: 24, unit: 'HOURS') }
+            steps {
+                script {
+                    notifySlack(
+                        channel: env.SLACK_CHANNEL,
+                        status:  'PENDING',
+                        message: "orders-api ${env.IMAGE_TAG} is in staging and awaiting production approval: ${env.BUILD_URL}input",
+                    )
+                }
+                input message: "Promote image ${env.IMAGE_TAG} to production?",
+                      ok: 'Deploy to production',
+                      submitter: 'release-managers'
+            }
+        }
+
+        stage('Deploy: Production') {
+            when { branch 'main' }
+            steps {
+                script {
+                    deployHelm(
+                        release:    env.HELM_RELEASE,
+                        chart:      env.CHART_PATH,
+                        namespace:  'orders-prod',
+                        cluster:    env.PROD_CLUSTER,
+                        region:     env.AWS_REGION,
+                        valuesFile: "${env.CHART_PATH}/values-prod.yaml",
+                        set:        ['image.tag': env.IMAGE_TAG, 'env.GIT_SHA': env.GIT_COMMIT],
+                    )
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                notifySlack(channel: env.SLACK_CHANNEL, status: 'SUCCESS')
+            }
+        }
+        failure {
+            script {
+                notifySlack(channel: env.SLACK_CHANNEL, status: 'FAILURE')
+            }
+        }
+        cleanup {
+            sh 'docker image rm --force ${IMAGE_URI} || true'
+            cleanWs()
+        }
+    }
+}

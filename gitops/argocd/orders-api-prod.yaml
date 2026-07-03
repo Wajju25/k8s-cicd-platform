@@ -1,0 +1,26 @@
+# Production application — no automated sync policy. A release manager
+# reviews the diff in the ArgoCD UI (or runs `argocd app sync orders-api-prod`)
+# to promote, which serves as the production approval gate in the GitOps model.
+# Rollback is `git revert` of the values bump, or `argocd app rollback`.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: orders-api-prod
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/wajahatuddinsyed/k8s-cicd-platform.git
+    targetRevision: main
+    path: charts/microservice
+    helm:
+      valueFiles:
+        - values-prod.yaml
+  destination:
+    server: https://prod-cluster.internal.example.com
+    namespace: orders-prod
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true

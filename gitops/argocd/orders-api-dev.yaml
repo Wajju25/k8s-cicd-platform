@@ -1,0 +1,38 @@
+# GitOps alternative to the push-based pipelines.
+#
+# In this model CI only builds, scans, and pushes the image, then opens a PR
+# that bumps image.tag in values-dev.yaml. ArgoCD watches the repository and
+# reconciles the cluster to match — no pipeline ever holds cluster
+# credentials. Dev auto-syncs; production (see orders-api-prod.yaml) requires
+# a manual sync as its approval gate.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: orders-api-dev
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/wajahatuddinsyed/k8s-cicd-platform.git
+    targetRevision: main
+    path: charts/microservice
+    helm:
+      valueFiles:
+        - values-dev.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: orders-dev
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 5m

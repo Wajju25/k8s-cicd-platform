@@ -1,0 +1,25 @@
+# ArgoCD AppProject scoping what the platform applications may deploy and where.
+# Apply to the cluster running ArgoCD:
+#   kubectl apply -f gitops/argocd/appproject.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform
+  namespace: argocd
+spec:
+  description: CI/CD reference platform workloads
+  sourceRepos:
+    - https://github.com/wajahatuddinsyed/k8s-cicd-platform.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: orders-dev
+    - server: https://kubernetes.default.svc
+      namespace: orders-staging
+    - server: https://prod-cluster.internal.example.com
+      namespace: orders-prod
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceWhitelist:
+    - group: "*"
+      kind: "*"

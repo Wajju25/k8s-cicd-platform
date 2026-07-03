@@ -1,0 +1,21 @@
+# Staging environment overlay — cluster: platform-nonprod, namespace: orders-staging.
+# Mirrors production sizing so load and soak tests are representative.
+
+replicaCount: 2
+
+ingress:
+  enabled: true
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/healthcheck-path: /healthz
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}]'
+    alb.ingress.kubernetes.io/group.name: platform-nonprod
+  hosts:
+    - host: orders.staging.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+
+env:
+  LOG_LEVEL: INFO
